@@ -1,0 +1,10 @@
+{
+  "name": "OpenMind AI",
+  "short_name": "OpenMind",
+  "description": "Search and reason from your own book library.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f5f6fa",
+  "theme_color": "#101a35",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}
