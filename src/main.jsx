@@ -1,154 +1,39 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { BookOpen, Plus, Search, Sparkles, Library, Trash2, Upload, FileText, ShieldCheck, Menu, X, Bookmark, ArrowUpRight, Lightbulb, MessageCircle, Download, Info } from 'lucide-react';
+import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist';
+import JSZip from 'jszip';
+import mammoth from 'mammoth';
+import { BookOpen, Plus, Sparkles, Library, Trash2, Upload, ShieldCheck, Menu, X, Bookmark, ArrowUpRight, Lightbulb, Download, Info, Search, FileText, HardDrive, RefreshCw } from 'lucide-react';
 import './style.css';
 
-const DB_NAME = 'openmind-library';
-const STORE = 'books';
-function openDB() {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 1);
-    request.onupgradeneeded = () => request.result.createObjectStore(STORE, { keyPath: 'id' });
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-async function getBooks() {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const req = db.transaction(STORE).objectStore(STORE).getAll();
-    req.onsuccess = () => resolve(req.result || []);
-    req.onerror = () => reject(req.error);
-  });
-}
-async function saveBook(book) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const req = db.transaction(STORE, 'readwrite').objectStore(STORE).put(book);
-    req.onsuccess = resolve; req.onerror = () => reject(req.error);
-  });
-}
-async function removeBook(id) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const req = db.transaction(STORE, 'readwrite').objectStore(STORE).delete(id);
-    req.onsuccess = resolve; req.onerror = () => reject(req.error);
-  });
-}
-const clean = s => s.replace(/\s+/g, ' ').trim();
-const words = s => (s.toLowerCase().match(/[a-z0-9']{2,}/g) || []).filter(w => !['the','and','that','this','with','from','what','when','where','which','would','could','should','about','into','have','your','does','why','how','are','was','were','for','you','but','not','can','all'].includes(w));
-function splitPassages(text) {
-  const blocks = text.split(/\n\s*\n/).map(clean).filter(x => x.length > 80);
-  const source = blocks.length ? blocks : text.match(/[^.!?]+[.!?]+/g)?.map(clean).filter(x => x.length > 70) || [];
-  const out = [];
-  source.forEach((block, i) => {
-    const sentences = block.match(/[^.!?]+[.!?]+|[^.!?]+$/g) || [block];
-    let chunk = '';
-    sentences.forEach(sentence => {
-      if ((chunk + ' ' + sentence).length > 850 && chunk) { out.push({ text: chunk.trim(), section: 'Passage ' + (i + 1) }); chunk = ''; }
-      chunk += ' ' + sentence;
-    });
-    if (chunk.trim()) out.push({ text: chunk.trim(), section: 'Passage ' + (i + 1) });
-  });
-  return out;
-}
-function findEvidence(question, books) {
-  const terms = [...new Set(words(question))];
-  if (!terms.length) return [];
-  const results = [];
-  books.forEach(book => book.passages.forEach((p, index) => {
-    const body = p.text.toLowerCase();
-    const hits = terms.filter(term => body.includes(term));
-    if (!hits.length) return;
-    const density = hits.length / terms.length;
-    const repetition = hits.reduce((n, term) => n + (body.split(term).length - 1), 0);
-    const score = density * 75 + Math.min(repetition, 8) * 2 + (body.length < 650 ? 4 : 0);
-    results.push({ ...p, bookId: book.id, bookTitle: book.title, score, hits, index });
-  }));
-  return results.sort((a,b) => b.score - a.score).slice(0, 8);
-}
-function makeAnswer(question, evidence) {
-  if (!evidence.length) return 'I could not find a strong matching passage in your current library. Try different keywords, or add another book. I will not invent an answer when the books do not contain supporting text.';
-  const top = evidence.slice(0, 4);
-  const terms = [...new Set(words(question))];
-  const lines = top.map(item => {
-    const sentences = item.text.match(/[^.!?]+[.!?]+|[^.!?]+$/g) || [item.text];
-    const best = sentences.map(s => ({s: clean(s), score: terms.filter(t => s.toLowerCase().includes(t)).length})).sort((a,b) => b.score-a.score)[0];
-    return best?.s || item.text;
-  }).filter(Boolean);
-  const unique = [...new Set(lines)].slice(0, 4);
-  return 'Here is what your library supports:\n\n' + unique.map((s,i) => (i+1)+'. ' + s).join('\n\n') + '\n\nTaken together, these passages are relevant to your question, but they are excerpts rather than a complete interpretation. Read the cited sections before treating this as a conclusion.';
-}
-function App() {
-  const [books,setBooks] = useState([]);
-  const [question,setQuestion] = useState('');
-  const [answer,setAnswer] = useState('');
-  const [evidence,setEvidence] = useState([]);
-  const [busy,setBusy] = useState(false);
-  const [notice,setNotice] = useState('');
-  const [active,setActive] = useState('ask');
-  const [mobileMenu,setMobileMenu] = useState(false);
-  const [queryMode,setQueryMode] = useState('ask');
-  const fileRef = useRef(null);
-  useEffect(() => {
-    getBooks().then(setBooks).catch(() => setNotice('Your browser storage is unavailable. Try a modern browser.'));
-    if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(()=>{});
-  }, []);
-  const totalPassages = useMemo(() => books.reduce((n,b)=>n+b.passages.length,0),[books]);
-  async function importFiles(files) {
-    setNotice('');
-    for (const file of Array.from(files || [])) {
-      if (!/\.(txt|md)$/i.test(file.name) && !['text/plain','text/markdown'].includes(file.type)) { setNotice('For this first version, upload .txt or .md books. PDF and EPUB support is not included yet.'); continue; }
-      const text = await file.text();
-      if (text.trim().length < 100) { setNotice(file.name + ' looks too short to index.'); continue; }
-      const book = { id: crypto.randomUUID(), title: file.name.replace(/\.(txt|md)$/i,''), fileName: file.name, size: file.size, added: new Date().toISOString(), passages: splitPassages(text) };
-      await saveBook(book);
-      setBooks(prev => [...prev,book]);
-      setNotice('Added “' + book.title + '” with ' + book.passages.length + ' searchable passages.');
-    }
-  }
-  async function deleteBook(book) {
-    await removeBook(book.id);
-    setBooks(prev=>prev.filter(b=>b.id!==book.id));
-    setEvidence([]); setAnswer('');
-    setNotice('Removed “'+book.title+'” from this browser.');
-  }
-  function ask(q=question) {
-    if (!q.trim()) return;
-    setBusy(true); setQuestion(q);
-    const found = findEvidence(q,books);
-    setEvidence(found);
-    setAnswer(makeAnswer(q,found));
-    setActive('ask'); setBusy(false);
-  }
-  function downloadGuide() {
-    const guide = 'OpenMind AI\n\nThis MVP runs entirely in your browser. Add .txt or .md book files, then search them. Your library is stored on this device in this browser. It is not uploaded to a server.\n\nCurrent limits: keyword retrieval and extractive summaries only. No LLM, embeddings, PDF/EPUB parser, cloud sync, or ChatGPT-grade reasoning.';
-    const url=URL.createObjectURL(new Blob([guide],{type:'text/plain'})); const a=document.createElement('a'); a.href=url; a.download='OpenMind-Getting-Started.txt'; a.click(); URL.revokeObjectURL(url);
-  }
-  return <div className="app-shell">
-    <aside className={'sidebar '+(mobileMenu?'open':'')}>
-      <div className="brand"><div className="brand-mark"><BookOpen size={22}/></div><div><b>OpenMind</b><span>BOOK RESEARCH STUDIO</span></div><button className="close-menu" onClick={()=>setMobileMenu(false)}><X size={19}/></button></div>
-      <button className={'nav-item '+(active==='ask'?'selected':'')} onClick={()=>{setActive('ask');setMobileMenu(false)}}><Sparkles size={18}/> Ask your library</button>
-      <button className={'nav-item '+(active==='library'?'selected':'')} onClick={()=>{setActive('library');setMobileMenu(false)}}><Library size={18}/> My library <span className="nav-count">{books.length}</span></button>
-      <div className="side-bottom"><div className="privacy-card"><ShieldCheck size={17}/><div><b>Your books stay yours</b><p>Files stay on this device. No AI API. No token bill.</p></div></div><button className="nav-item muted" onClick={downloadGuide}><Download size={17}/> Getting started</button><div className="version">EARLY ACCESS · 0.1.0</div></div>
-    </aside>
-    {mobileMenu && <div className="scrim" onClick={()=>setMobileMenu(false)} />}
-    <main className="main">
-      <header className="topbar"><button className="menu-button" onClick={()=>setMobileMenu(true)}><Menu size={21}/></button><div className="crumb">Workspace <span>/</span> {active==='ask'?'Ask your library':'My library'}</div><div className="top-status"><span className="status-dot"/> LOCAL MODE</div></header>
-      <div className="content">
-        {active==='ask' ? <section className="ask-page">
-          <div className="hero"><div className="eyebrow"><span/> YOUR BOOKS. CONNECTED IDEAS.</div><h1>Think deeper.<br/><em>Read between</em> the lines.</h1><p className="hero-copy">Ask questions across your books. Find the passages, compare ideas, and follow the evidence.</p></div>
-          <div className="ask-panel"><div className="panel-label"><Sparkles size={16}/> ASK YOUR LIBRARY</div><textarea value={question} onChange={e=>setQuestion(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();ask()}}} placeholder="What do my books say about fear, identity, or human behaviour?" rows={3}/><div className="ask-bottom"><span>Searches {books.length} {books.length===1?'book':'books'} · {totalPassages} passages</span><button className="ask-button" onClick={()=>ask()} disabled={!question.trim()||busy}><span>Explore answer</span><ArrowUpRight size={17}/></button></div></div>
-          <div className="suggestions"><span>TRY ASKING</span>{['What makes a belief difficult to question?','How do authors describe fear?','Compare different views on happiness.'].map(q=><button key={q} onClick={()=>ask(q)}>{q}<ArrowUpRight size={14}/></button>)}</div>
-          {notice && <div className="notice"><Info size={16}/>{notice}</div>}
-          {answer && <section className="answer-card"><div className="answer-head"><div className="answer-icon"><Lightbulb size={18}/></div><div><b>Evidence-led response</b><span>{evidence.length} relevant passages found</span></div><span className="grounded">FROM YOUR BOOKS</span></div><div className="answer-body">{answer.split('\n').map((line,i)=>line?<p key={i}>{line}</p>:<div key={i} className="answer-gap"/>)}</div>{evidence.length>0&&<div className="sources"><h3><Bookmark size={15}/> SOURCE PASSAGES</h3>{evidence.slice(0,5).map((item,i)=><article className="source" key={item.bookId+'-'+item.index}><div className="source-meta"><b>{item.bookTitle}</b><span>{item.section}</span></div><p>“{item.text.slice(0,420)}{item.text.length>420?'…':''}”</p><div className="match-tags">{item.hits.slice(0,5).map(t=><span key={t}>{t}</span>)}</div></article>)}</div>}</section>}
-          {books.length===0 && <div className="empty-library"><div className="empty-icon"><BookOpen size={22}/></div><div><b>Your library is waiting for its first book.</b><p>Add a plain-text book to start exploring ideas across its passages.</p></div><button onClick={()=>fileRef.current?.click()}><Plus size={16}/> Add a book</button></div>}
-          <div className="capability-note"><ShieldCheck size={15}/><span><b>Private by design.</b> Search happens on your device. This first version uses keyword matching and quoted source passages, not a generative AI model.</span></div>
-        </section> : <section className="library-page"><div className="page-heading"><div><div className="eyebrow"><span/> YOUR PERSONAL COLLECTION</div><h1>My <em>library.</em></h1><p>Books you add are stored privately in this browser.</p></div><button className="primary-button" onClick={()=>fileRef.current?.click()}><Plus size={17}/> Add books</button></div><div className="library-stats"><div><b>{books.length}</b><span>BOOKS</span></div><div><b>{totalPassages}</b><span>PASSAGES</span></div><div><b>0</b><span>API TOKENS USED</span></div></div>{books.length===0?<div className="library-empty"><BookOpen size={32}/><h2>A bookshelf with room to grow.</h2><p>Upload .txt or .md files to create your searchable library.</p><button className="primary-button" onClick={()=>fileRef.current?.click()}><Upload size={16}/> Choose files</button></div>:<div className="book-list">{books.map(book=><article className="book-row" key={book.id}><div className="book-cover"><BookOpen size={23}/></div><div className="book-info"><b>{book.title}</b><span>{book.passages.length} passages · {(book.size/1024).toFixed(0)} KB · Added {new Date(book.added).toLocaleDateString()}</span></div><button className="icon-button" title="Remove book" onClick={()=>deleteBook(book)}><Trash2 size={17}/></button></article>)}</div>}{notice&&<div className="notice"><Info size={16}/>{notice}</div>}</section>}
-      </div>
-      <footer className="footer"><span>OPENMIND AI</span><span>NO API KEYS · NO SUBSCRIPTIONS · YOUR DATA STAYS LOCAL</span></footer>
-    </main>
-    <input ref={fileRef} type="file" accept=".txt,.md,text/plain,text/markdown" multiple hidden onChange={e=>{importFiles(e.target.files);e.target.value='';}}/>
-  </div>;
+GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString();
+const DB_NAME='openmind-library', STORE='books', MAX_FILE=50*1024*1024;
+function openDB(){return new Promise((resolve,reject)=>{const r=indexedDB.open(DB_NAME,2);r.onupgradeneeded=()=>{if(!r.result.objectStoreNames.contains(STORE))r.result.createObjectStore(STORE,{keyPath:'id'});};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
+async function getBooks(){const db=await openDB();return new Promise((resolve,reject)=>{const r=db.transaction(STORE).objectStore(STORE).getAll();r.onsuccess=()=>resolve(r.result||[]);r.onerror=()=>reject(r.error);});}
+async function saveBook(book){const db=await openDB();return new Promise((resolve,reject)=>{const r=db.transaction(STORE,'readwrite').objectStore(STORE).put(book);r.onsuccess=resolve;r.onerror=()=>reject(r.error);});}
+async function removeBook(id){const db=await openDB();return new Promise((resolve,reject)=>{const r=db.transaction(STORE,'readwrite').objectStore(STORE).delete(id);r.onsuccess=resolve;r.onerror=()=>reject(r.error);});}
+const clean=s=>String(s||'').replace(/\u0000/g,' ').replace(/[ \t]+/g,' ').replace(/\n{3,}/g,'\n\n').trim();
+const STOP=new Set('the and that this with from what when where which would could should about into have your does why how are was were for you but not can all their them they then than there here have has had its our out use using used'.split(' '));
+const words=s=>(String(s||'').toLowerCase().match(/[a-z0-9']{2,}/g)||[]).filter(w=>!STOP.has(w));
+function splitPassages(text){const normalized=clean(text);const paragraphs=normalized.split(/\n\s*\n/).map(clean).filter(x=>x.length>45);const source=paragraphs.length?paragraphs:normalized.match(/[^.!?]+[.!?]+|[^.!?]+$/g)?.map(clean).filter(x=>x.length>45)||[];const out=[];let count=0;for(const block of source){const sentences=block.match(/[^.!?]+[.!?]+|[^.!?]+$/g)||[block];let chunk='';for(const sentence of sentences){if((chunk+' '+sentence).length>950&&chunk){out.push({text:chunk.trim(),section:'Passage '+(++count)});chunk='';}chunk+=' '+sentence;}if(chunk.trim())out.push({text:chunk.trim(),section:'Passage '+(++count)});}return out;}
+async function extractPdf(file,onProgress){const data=new Uint8Array(await file.arrayBuffer());const pdf=await getDocument({data}).promise;let text='';for(let n=1;n<=pdf.numPages;n++){const page=await pdf.getPage(n);const content=await page.getTextContent();const line=content.items.map(x=>x.str||'').join(' ');text+='\n\n[Page '+n+']\n'+line;onProgress(Math.round(n/pdf.numPages*100));}return text;}
+async function extractEpub(file,onProgress){const zip=await JSZip.loadAsync(file);const container=await zip.file('META-INF/container.xml')?.async('text');if(!container)throw new Error('This EPUB is missing its container metadata.');const xml=new DOMParser().parseFromString(container,'application/xml');const opfPath=xml.querySelector('rootfile')?.getAttribute('full-path');if(!opfPath)throw new Error('Could not locate the EPUB book package.');const opf=await zip.file(opfPath)?.async('text');if(!opf)throw new Error('The EPUB package file is missing.');const doc=new DOMParser().parseFromString(opf,'application/xml');const base=opfPath.split('/').slice(0,-1).join('/');const items=new Map([...doc.querySelectorAll('manifest item')].map(x=>[x.getAttribute('id'),x.getAttribute('href')]));const spine=[...doc.querySelectorAll('spine itemref')];let text='';for(let i=0;i<spine.length;i++){const href=items.get(spine[i].getAttribute('idref'));if(!href)continue;const path=(base?base+'/':'')+decodeURIComponent(href.split('#')[0]);const entry=zip.file(path);if(!entry)continue;const html=await entry.async('text');const page=new DOMParser().parseFromString(html,'text/html');page.querySelectorAll('script,style,nav,svg').forEach(x=>x.remove());text+='\n\n'+(page.body?.textContent||'');onProgress(Math.round((i+1)/spine.length*100));}return text;}
+async function extractDocx(file){const result=await mammoth.extractRawText({arrayBuffer:await file.arrayBuffer()});return result.value;}
+async function extractFile(file,onProgress){const ext=file.name.split('.').pop().toLowerCase();if(ext==='pdf')return extractPdf(file,onProgress);if(ext==='epub')return extractEpub(file,onProgress);if(ext==='docx')return extractDocx(file);if(ext==='txt'||ext==='md'||ext==='text')return file.text();throw new Error('Unsupported format. Choose PDF, EPUB, DOCX, TXT or MD.');}
+function findEvidence(question,books){const terms=[...new Set(words(question))];if(!terms.length)return[];const results=[];for(const book of books){for(let i=0;i<book.passages.length;i++){const p=book.passages[i],body=p.text.toLowerCase(),hits=terms.filter(t=>body.includes(t));if(!hits.length)continue;const density=hits.length/terms.length,repetition=hits.reduce((n,t)=>n+(body.split(t).length-1),0),score=density*75+Math.min(repetition,8)*2+(body.length<650?4:0);results.push({...p,bookId:book.id,bookTitle:book.title,score,hits,index:i});}}return results.sort((a,b)=>b.score-a.score).slice(0,10);}
+function makeAnswer(evidence){if(!evidence.length)return 'I could not find a matching passage in your current library. Try different keywords or add another book. I will not invent an answer without supporting text.';const terms=[...new Set(evidence.flatMap(x=>x.hits))];const sentences=evidence.slice(0,5).flatMap(item=>(item.text.match(/[^.!?]+[.!?]+|[^.!?]+$/g)||[item.text]).map(s=>({s:clean(s),score:terms.filter(t=>s.toLowerCase().includes(t)).length,book:item.bookTitle,section:item.section})));const chosen=[];for(const s of sentences.sort((a,b)=>b.score-a.score)){if(s.score&& !chosen.some(x=>x.s===s.s))chosen.push(s);if(chosen.length===4)break;}return 'Relevant passages from your library:\n\n'+chosen.map((x,i)=>(i+1)+'. '+x.s).join('\n\n')+'\n\nThese are source excerpts selected by keyword relevance, not an AI-generated interpretation. Compare the citations below before drawing a conclusion.';}
+function App(){
+ const [books,setBooks]=useState([]),[question,setQuestion]=useState(''),[answer,setAnswer]=useState(''),[evidence,setEvidence]=useState([]),[active,setActive]=useState('ask'),[mobileMenu,setMobileMenu]=useState(false),[notice,setNotice]=useState(''),[progress,setProgress]=useState(null),[dragging,setDragging]=useState(false),[search,setSearch]=useState('');
+ const fileRef=useRef(null);
+ useEffect(()=>{getBooks().then(setBooks).catch(()=>setNotice('Browser storage could not be opened. Check available device storage and browser permissions.'));if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});},[]);
+ const totalPassages=useMemo(()=>books.reduce((n,b)=>n+b.passages.length,0),[books]);
+ const filteredBooks=useMemo(()=>books.filter(b=>b.title.toLowerCase().includes(search.toLowerCase())),[books,search]);
+ async function importFiles(fileList){const files=Array.from(fileList||[]);if(!files.length)return;setNotice('');for(let i=0;i<files.length;i++){const file=files[i];try{const ext=file.name.split('.').pop().toLowerCase();if(!['pdf','epub','docx','txt','md','text'].includes(ext))throw new Error('Unsupported file type. Supported: PDF, EPUB, DOCX, TXT and MD.');if(file.size>MAX_FILE)throw new Error('File is larger than 50 MB. Please split it into smaller files.');if(file.size===0)throw new Error('This file is empty.');if(books.some(b=>b.fileName===file.name&&b.size===file.size)){setNotice('Skipped '+file.name+': it is already in your library.');continue;}setProgress({name:file.name,percent:0,label:'Reading file'});const raw=await extractFile(file,p=>setProgress({name:file.name,percent:p,label:'Extracting text'}));const text=clean(raw);if(text.length<80)throw new Error(ext==='pdf'?'No selectable text found. This may be a scanned PDF and needs OCR.':'Could not extract enough readable text from this file.');const passages=splitPassages(text);if(!passages.length)throw new Error('No readable passages found in this file.');const book={id:crypto.randomUUID(),title:file.name.replace(/\.[^.]+$/,''),fileName:file.name,size:file.size,added:new Date().toISOString(),format:ext.toUpperCase(),passages};await saveBook(book);setBooks(prev=>[...prev,book]);setNotice('Successfully added '+file.name+' with '+passages.length+' searchable passages.');}catch(err){setNotice(file.name+': '+(err?.message||'Upload failed. Please try another file.'));}finally{setProgress(null);}}}
+ async function deleteBook(book){if(!window.confirm('Remove “'+book.title+'” and its indexed passages from this browser?'))return;await removeBook(book.id);setBooks(prev=>prev.filter(b=>b.id!==book.id));setEvidence([]);setAnswer('');setNotice('Removed '+book.title+'.');}
+ function ask(q=question){if(!q.trim())return;const found=findEvidence(q,books);setQuestion(q);setEvidence(found);setAnswer(makeAnswer(found));setActive('ask');}
+ function backup(){const payload={app:'OpenMind AI',version:2,exportedAt:new Date().toISOString(),books};const url=URL.createObjectURL(new Blob([JSON.stringify(payload)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='openmind-library-backup.json';a.click();URL.revokeObjectURL(url);setNotice('Library backup downloaded. Keep it somewhere safe.');}
+ async function restore(file){try{const data=JSON.parse(await file.text());if(!Array.isArray(data.books))throw new Error('This is not an OpenMind backup file.');let count=0;for(const b of data.books){if(!b.title||!Array.isArray(b.passages))continue;const restored={...b,id:crypto.randomUUID()};await saveBook(restored);count++;}setBooks(await getBooks());setNotice('Restored '+count+' books from backup.');}catch(e){setNotice(e.message||'Could not restore this backup.');}}
+ const pickFiles=()=>fileRef.current?.click();
+ return <div className="app-shell"><aside className={'sidebar '+(mobileMenu?'open':'')}><div className="brand"><div className="brand-mark"><BookOpen size={22}/></div><div><b>OpenMind</b><span>BOOK RESEARCH STUDIO</span></div><button className="close-menu" onClick={()=>setMobileMenu(false)}><X size={19}/></button></div><button className={'nav-item '+(active==='ask'?'selected':'')} onClick={()=>{setActive('ask');setMobileMenu(false)}}><Sparkles size={18}/> Ask your library</button><button className={'nav-item '+(active==='library'?'selected':'')} onClick={()=>{setActive('library');setMobileMenu(false)}}><Library size={18}/> My library <span className="nav-count">{books.length}</span></button><div className="side-bottom"><div className="privacy-card"><ShieldCheck size={17}/><div><b>Private by design</b><p>Your files stay in this browser. No AI API or token charges.</p></div></div><button className="nav-item muted" onClick={backup}><Download size={17}/> Back up my library</button><div className="version">MVP · 0.2.0</div></div></aside>{mobileMenu&&<div className="scrim" onClick={()=>setMobileMenu(false)}/>}<main className="main"><header className="topbar"><button className="menu-button" onClick={()=>setMobileMenu(true)}><Menu size={21}/></button><div className="crumb">Workspace <span>/</span> {active==='ask'?'Ask your library':'My library'}</div><div className="top-status"><span className="status-dot"/> LOCAL MODE</div></header><div className="content">{active==='ask'?<section className="ask-page"><div className="hero"><div className="eyebrow"><span/> YOUR BOOKS. CONNECTED IDEAS.</div><h1>Think deeper.<br/><em>Read between</em> the lines.</h1><p className="hero-copy">Search your books, find relevant passages and follow the evidence.</p></div><div className="ask-panel"><div className="panel-label"><Sparkles size={16}/> ASK YOUR LIBRARY</div><textarea value={question} onChange={e=>setQuestion(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();ask();}}} placeholder="Ask a question about the books you've added..." rows={3}/><div className="ask-bottom"><span>{books.length} books · {totalPassages} passages indexed</span><button className="ask-button" onClick={()=>ask()} disabled={!question.trim()}><span>Find evidence</span><ArrowUpRight size={17}/></button></div></div><div className="suggestions"><span>TRY ASKING</span>{['What do these books say about fear?','How do authors describe identity?','Find passages about changing beliefs.'].map(q=><button key={q} onClick={()=>ask(q)}>{q}<ArrowUpRight size={14}/></button>)}</div>{notice&&<div className="notice"><Info size={16}/>{notice}</div>}{answer&&<section className="answer-card"><div className="answer-head"><div className="answer-icon"><Lightbulb size={18}/></div><div><b>Evidence-led results</b><span>{evidence.length} relevant passages found</span></div><span className="grounded">YOUR LIBRARY</span></div><div className="answer-body">{answer.split('\n').map((line,i)=>line?<p key={i}>{line}</p>:<div key={i} className="answer-gap"/>)}</div>{evidence.length>0&&<div className="sources"><h3><Bookmark size={15}/> SOURCE PASSAGES</h3>{evidence.map((item,i)=><article className="source" key={item.bookId+'-'+item.index}><div className="source-meta"><b>{item.bookTitle}</b><span>{item.section}</span></div><p>“{item.text.slice(0,650)}{item.text.length>650?'…':''}”</p><div className="match-tags">{item.hits.map(t=><span key={t}>{t}</span>)}</div></article>)}</div>}</section>}{books.length===0&&<div className="upload-card"><div className="upload-symbol"><Upload size={24}/></div><div><b>Start with your first book</b><p>Upload PDF, EPUB, Word or text files. Up to 50 MB each.</p></div><button className="primary-button" onClick={pickFiles}><Plus size={16}/> Choose files</button></div>}<div className="capability-note"><ShieldCheck size={15}/><span><b>Your files stay on this device.</b> Search uses local keyword matching. No generative AI model is connected in this free version.</span></div></section>:<section className="library-page"><div className="page-heading"><div><div className="eyebrow"><span/> YOUR PERSONAL COLLECTION</div><h1>My <em>library.</em></h1><p>Import and manage your book collection on this device.</p></div><button className="primary-button" onClick={pickFiles}><Plus size={17}/> Add books</button></div><div className="library-stats"><div><b>{books.length}</b><span>BOOKS</span></div><div><b>{totalPassages}</b><span>PASSAGES</span></div><div><b>0</b><span>API TOKENS</span></div></div><div className="library-tools"><div className="search-box"><Search size={16}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Find a book in your library"/></div><button className="secondary-button" onClick={backup}><Download size={15}/> Backup</button><button className="secondary-button" onClick={()=>document.getElementById('restore-input')?.click()}><RefreshCw size={15}/> Restore</button></div>{filteredBooks.length===0?<div className="library-empty"><BookOpen size={32}/><h2>{books.length?'No matching books.':'Your bookshelf is waiting.'}</h2><p>{books.length?'Try another title.':'Add PDF, EPUB, DOCX, TXT or MD books to begin.'}</p><button className="primary-button" onClick={pickFiles}><Upload size={16}/> Choose files</button></div>:<div className="book-list">{filteredBooks.map(book=><article className="book-row" key={book.id}><div className="book-cover"><BookOpen size={23}/></div><div className="book-info"><b>{book.title}</b><span>{book.format||'TEXT'} · {book.passages.length} passages · {(book.size/1024/1024).toFixed(2)} MB · {new Date(book.added).toLocaleDateString()}</span></div><button className="icon-button" title="Remove book" onClick={()=>deleteBook(book)}><Trash2 size={17}/></button></article>)}</div>}</section>}</div><footer className="footer"><span>OPENMIND AI</span><span>NO PAID AI · LOCAL LIBRARY · BACKUP AVAILABLE</span></footer></main><input ref={fileRef} type="file" accept=".pdf,.epub,.docx,.txt,.md,.text,application/pdf,application/epub+zip,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown" multiple hidden onChange={e=>{importFiles(e.target.files);e.target.value='';}}/><input id="restore-input" type="file" accept=".json,application/json" hidden onChange={e=>{if(e.target.files?.[0])restore(e.target.files[0]);e.target.value='';}}/>{progress&&<div className="progress-overlay"><div className="progress-card"><div className="progress-icon"><FileText size={22}/></div><b>Adding {progress.name}</b><span>{progress.label} · {progress.percent}%</span><div className="progress-track"><i style={{width:progress.percent+'%'}}/></div><small>Keep this page open until processing finishes.</small></div></div>}</div>;
 }
 createRoot(document.getElementById('root')).render(<App/>);
